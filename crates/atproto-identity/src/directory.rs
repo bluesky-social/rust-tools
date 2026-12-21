@@ -1,7 +1,6 @@
 //! Resolving DIDs to identities, with a small cache.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -65,6 +64,11 @@ impl Default for DirectoryConfig {
 struct Entry {
     identity: Arc<Identity>,
     expires_at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct Cache {
+    entries: HashMap<Did, Entry>,
     generation: u64,
 }
 
@@ -79,8 +83,7 @@ pub struct Directory {
     client: Client,
     ttl: Duration,
     capacity: usize,
-    cache: Mutex<HashMap<Did, Entry>>,
-    generation: AtomicU64,
+    cache: Mutex<Cache>,
 }
 
 impl Directory {
@@ -118,17 +121,16 @@ impl Directory {
             client,
             ttl: config.ttl,
             capacity: config.capacity.max(1),
-            cache: Mutex::new(HashMap::new()),
-            generation: AtomicU64::new(0),
+            cache: Mutex::new(Cache::default()),
         }
     }
 
     /// Resolve a DID, using the cache when the entry is still fresh.
     pub async fn lookup_did(&self, did: &Did) -> Result<Arc<Identity>, Error> {
-        let generation = self.generation.load(Ordering::Relaxed);
-        if let Some(hit) = self.cached(did, generation) {
-            return Ok(hit);
-        }
+        let generation = match self.cached_or_generation(did) {
+            Ok(hit) => return Ok(hit),
+            Err(generation) => generation,
+        };
         let identity = Arc::new(self.resolve(did).await?);
         self.store(did.clone(), identity.clone(), generation);
         Ok(identity)
@@ -147,24 +149,22 @@ impl Directory {
     ///
     /// The generation exists so a resolution that was already in flight when
     /// `purge` ran cannot write its (possibly pre-purge) answer back into the
-    /// cache: it captured the old generation and `cached` refuses entries from
-    /// an older one. Entries already cached are re-stamped to the new
-    /// generation, so purging one DID does not invalidate every other identity.
+    /// cache: `store` drops writes whose captured generation no longer matches
+    /// the current one. Existing entries remain cached, so purging one DID does
+    /// not invalidate every other identity.
     pub fn purge(&self, did: &Did) {
         let mut cache = self.cache.lock().expect("directory cache lock");
-        let generation = self
-            .generation
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
-        cache.remove(did);
-        for entry in cache.values_mut() {
-            entry.generation = generation;
-        }
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.entries.remove(did);
     }
 
     /// Number of cached identities. Intended for tests and diagnostics.
     pub fn len(&self) -> usize {
-        self.cache.lock().expect("directory cache lock").len()
+        self.cache
+            .lock()
+            .expect("directory cache lock")
+            .entries
+            .len()
     }
 
     /// Whether the cache is empty.
@@ -172,44 +172,47 @@ impl Directory {
         self.len() == 0
     }
 
-    fn cached(&self, did: &Did, generation: u64) -> Option<Arc<Identity>> {
+    fn cached_or_generation(&self, did: &Did) -> Result<Arc<Identity>, u64> {
         let cache = self.cache.lock().expect("directory cache lock");
-        let entry = cache.get(did)?;
-        if entry.expires_at <= Instant::now() || entry.generation != generation {
-            None
-        } else {
-            Some(entry.identity.clone())
+        if let Some(entry) = cache.entries.get(did) {
+            if entry.expires_at > Instant::now() {
+                return Ok(entry.identity.clone());
+            }
         }
+        Err(cache.generation)
     }
 
     fn store(&self, did: Did, identity: Arc<Identity>, generation: u64) {
         let mut cache = self.cache.lock().expect("directory cache lock");
-        if cache.len() >= self.capacity && !cache.contains_key(&did) {
+        if cache.generation != generation {
+            return;
+        }
+        if cache.entries.len() >= self.capacity && !cache.entries.contains_key(&did) {
             // Evict an arbitrary expired entry if there is one; otherwise drop
             // the first key. The cache is an optimisation, not a correctness
             // mechanism, so a simple policy is enough.
             let now = Instant::now();
             let expired = cache
+                .entries
                 .iter()
                 .find(|(_, entry)| entry.expires_at <= now)
                 .map(|(key, _)| key.clone());
             match expired {
                 Some(key) => {
-                    cache.remove(&key);
+                    cache.entries.remove(&key);
                 }
                 None => {
-                    if let Some(key) = cache.keys().next().cloned() {
-                        cache.remove(&key);
+                    if let Some(key) = cache.entries.keys().next().cloned() {
+                        cache.entries.remove(&key);
                     }
                 }
             }
         }
-        cache.insert(
+        cache.entries.insert(
             did,
             Entry {
                 identity,
                 expires_at: Instant::now() + self.ttl,
-                generation,
             },
         );
     }

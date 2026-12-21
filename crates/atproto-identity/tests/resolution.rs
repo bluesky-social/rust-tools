@@ -1,7 +1,7 @@
 //! Resolution against a stand-in PLC directory.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -201,4 +201,95 @@ async fn purging_one_did_keeps_the_others_cached() {
 
     dir.lookup_did(&a).await.expect("a refetched");
     assert_eq!(hits.load(Ordering::SeqCst), 3, "purging a must refetch a");
+}
+
+#[tokio::test]
+async fn in_flight_resolution_before_purge_is_not_cached_or_resurrected() {
+    // Regression test: an in-flight lookup that started before `purge(&a)` must
+    // not write its stale answer back into the cache, where a later `purge(&b)`
+    // would otherwise resurrect it or where it would overwrite a newer lookup.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let first_started = Arc::new(AtomicBool::new(false));
+    let release_first = Arc::new(AtomicBool::new(false));
+
+    let server_hits = hits.clone();
+    let server_started = first_started.clone();
+    let server_release = release_first.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let hit = server_hits.fetch_add(1, Ordering::SeqCst);
+            let started = server_started.clone();
+            let release = server_release.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let did = path.trim_start_matches('/');
+                let endpoint = if hit == 0 {
+                    started.store(true, Ordering::SeqCst);
+                    while !release.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    "https://old-pds.example.com"
+                } else {
+                    "https://new-pds.example.com"
+                };
+                let body = format!(
+                    r##"{{"id":"{did}","service":[{{"id":"#atproto_pds","type":"AtprotoPersonalDataServer","serviceEndpoint":"{endpoint}"}}]}}"##
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let dir = Arc::new(directory(addr));
+    let a = Did::parse("did:plc:ewvi7nxzyoun6zhxrhs64oiz").expect("did");
+    let b = Did::parse("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa").expect("did");
+
+    let dir_bg = dir.clone();
+    let a_bg = a.clone();
+    let in_flight = tokio::spawn(async move { dir_bg.lookup_pds(&a_bg).await });
+
+    while !first_started.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Purge `a` while the first resolution is still in flight.
+    dir.purge(&a);
+
+    // Let the stale resolution finish and try to store its result.
+    release_first.store(true, Ordering::SeqCst);
+    assert_eq!(
+        in_flight.await.expect("task").expect("stale caller answer"),
+        "https://old-pds.example.com"
+    );
+    assert_eq!(
+        dir.len(),
+        0,
+        "stale in-flight answer must not be written into the cache"
+    );
+
+    // Purging an unrelated DID must not resurrect the stale entry for `a`.
+    dir.purge(&b);
+    assert_eq!(
+        dir.lookup_pds(&a).await.expect("fresh lookup"),
+        "https://new-pds.example.com"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
